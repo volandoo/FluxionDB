@@ -49,6 +49,41 @@ void sendToUwsSocket(void* socket, std::string_view message, bool closeAfterSend
     }
 }
 
+struct RequestLogFields {
+    std::string col;
+    std::string doc;
+};
+
+RequestLogFields requestLogFields(std::string_view type, std::string_view data)
+{
+    if (type != MessageType::QuerySessions &&
+        type != MessageType::QueryDocument &&
+        type != MessageType::DeleteDocument &&
+        type != MessageType::DeleteCollection &&
+        type != MessageType::DeleteRecord &&
+        type != MessageType::DeleteRecordsRange &&
+        type != MessageType::GetValue &&
+        type != MessageType::GetValues &&
+        type != MessageType::GetAllValues &&
+        type != MessageType::GetAllKeys &&
+        type != MessageType::SetValue &&
+        type != MessageType::RemoveValue)
+    {
+        return {};
+    }
+
+    Json parsed;
+    if (!JsonHelpers::parse(data, parsed) || !parsed.is_object())
+    {
+        return {};
+    }
+
+    return {
+        JsonHelpers::stringValue(parsed, "col"),
+        JsonHelpers::stringValue(parsed, "doc"),
+    };
+}
+
 } // namespace
 
 WebSocket::WebSocket(std::string masterKey, std::string dataFolder, int flushIntervalSeconds)
@@ -283,11 +318,14 @@ void WebSocket::processMessage(ClientInfo& client, void* socket, ClientSender se
     constexpr std::int64_t SlowRequestMs = 250;
     if (response.size() >= LargeResponseBytes || elapsedMs >= SlowRequestMs)
     {
+        const RequestLogFields fields = requestLogFields(msg.type, msg.data);
         std::cerr << "Request "
                   << "client=" << (client.name.empty() ? "-" : client.name)
                   << " ip=" << client.ip
                   << " id=" << client.id
                   << " type=" << msg.type
+                  << " col=" << (fields.col.empty() ? "-" : fields.col)
+                  << " doc=" << (fields.doc.empty() ? "-" : fields.doc)
                   << " requestBytes=" << message.size()
                   << " responseBytes=" << response.size()
                   << " elapsedMs=" << elapsedMs

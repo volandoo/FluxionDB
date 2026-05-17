@@ -425,6 +425,10 @@ void Collection::deleteRecordsInRange(std::string_view key, std::int64_t fromTs,
     {
         m_data.erase(it);
     }
+    else
+    {
+        records.shrink_to_fit();
+    }
 
     if (m_storage != nullptr)
     {
