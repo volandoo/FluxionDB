@@ -1,10 +1,16 @@
 #ifndef SQLITESTORAGE_H
 #define SQLITESTORAGE_H
 
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <sqlite3.h>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 class SqliteStorage
@@ -58,14 +64,39 @@ public:
     bool checkpointWal(bool truncate);
 
 private:
+    struct WriteJob;
+
     bool ensureSchema();
     bool exec(std::string_view sql) const;
+    bool enqueueWrite(std::function<bool()> operation, bool waitForCompletion);
+    void startWriteThread();
+    void stopWriteThread();
+    void writeLoop();
     void logError(std::string_view context) const;
+
+    bool upsertRecordNow(std::string_view collection, std::string_view document, std::int64_t timestamp, std::string_view data);
+    bool deleteRecordNow(std::string_view collection, std::string_view document, std::int64_t timestamp);
+    bool deleteRecordsInRangeNow(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs);
+    bool deleteDocumentNow(std::string_view collection, std::string_view document);
+    bool deleteCollectionNow(std::string_view collection);
+    bool upsertKeyValueNow(std::string_view collection, std::string_view key, std::string_view value);
+    bool removeKeyValueNow(std::string_view collection, std::string_view key);
+    bool upsertApiKeyNow(std::string_view key, std::string_view scope, bool deletable);
+    bool deleteApiKeyNow(std::string_view key);
+    bool execNow(std::string_view sql) const;
+    bool checkpointWalNow(bool truncate);
+
     static void bindText(sqlite3_stmt* stmt, int index, std::string_view value);
     static std::string columnText(sqlite3_stmt* stmt, int index);
 
     sqlite3* m_db = nullptr;
     std::string m_dbFilePath;
+    std::thread m_writeThread;
+    std::deque<std::shared_ptr<WriteJob>> m_writeQueue;
+    std::mutex m_writeMutex;
+    std::condition_variable m_writeCv;
+    bool m_writeStopping = false;
+    bool m_acceptingWrites = false;
 };
 
 #endif // SQLITESTORAGE_H

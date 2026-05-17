@@ -63,6 +63,15 @@ void logDeleteIfSignificant(std::string_view operation,
 
 } // namespace
 
+struct SqliteStorage::WriteJob {
+    std::function<bool()> operation;
+    bool waitForCompletion = false;
+    bool done = false;
+    bool result = false;
+    std::mutex mutex;
+    std::condition_variable cv;
+};
+
 SqliteStorage::~SqliteStorage()
 {
     shutdown();
@@ -104,6 +113,8 @@ bool SqliteStorage::initialize(std::string_view dataFolder)
         return false;
     }
 
+    startWriteThread();
+
     std::cerr << "SQLite storage initialized at " << m_dbFilePath << '\n';
     return true;
 }
@@ -115,7 +126,8 @@ void SqliteStorage::shutdown()
         return;
     }
 
-    checkpointWal(true);
+    stopWriteThread();
+    checkpointWalNow(true);
     sqlite3_close(m_db);
     m_db = nullptr;
 }
@@ -205,7 +217,128 @@ std::vector<SqliteStorage::StoredKeyValue> SqliteStorage::fetchKeyValues(std::st
     return rows;
 }
 
+bool SqliteStorage::enqueueWrite(std::function<bool()> operation, bool waitForCompletion)
+{
+    if (operation == nullptr)
+    {
+        return false;
+    }
+
+    auto job = std::make_shared<WriteJob>();
+    job->operation = std::move(operation);
+    job->waitForCompletion = waitForCompletion;
+
+    {
+        std::lock_guard<std::mutex> lock(m_writeMutex);
+        if (!m_acceptingWrites)
+        {
+            return false;
+        }
+        m_writeQueue.push_back(job);
+    }
+    m_writeCv.notify_one();
+
+    if (!waitForCompletion)
+    {
+        return true;
+    }
+
+    std::unique_lock<std::mutex> lock(job->mutex);
+    job->cv.wait(lock, [&job]() {
+        return job->done;
+    });
+    return job->result;
+}
+
+void SqliteStorage::startWriteThread()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_writeMutex);
+        if (m_acceptingWrites)
+        {
+            return;
+        }
+        m_writeStopping = false;
+        m_acceptingWrites = true;
+    }
+
+    m_writeThread = std::thread([this]() {
+        writeLoop();
+    });
+}
+
+void SqliteStorage::stopWriteThread()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_writeMutex);
+        m_acceptingWrites = false;
+        m_writeStopping = true;
+    }
+    m_writeCv.notify_all();
+
+    if (m_writeThread.joinable())
+    {
+        m_writeThread.join();
+    }
+}
+
+void SqliteStorage::writeLoop()
+{
+    while (true)
+    {
+        std::shared_ptr<WriteJob> job;
+        {
+            std::unique_lock<std::mutex> lock(m_writeMutex);
+            m_writeCv.wait(lock, [this]() {
+                return m_writeStopping || !m_writeQueue.empty();
+            });
+
+            if (m_writeStopping && m_writeQueue.empty())
+            {
+                return;
+            }
+
+            job = m_writeQueue.front();
+            m_writeQueue.pop_front();
+        }
+
+        bool result = false;
+        try
+        {
+            result = job->operation();
+        }
+        catch (const std::exception& error)
+        {
+            std::cerr << "SQLite write job failed: " << error.what() << '\n';
+        }
+        catch (...)
+        {
+            std::cerr << "SQLite write job failed with unknown error\n";
+        }
+
+        if (job->waitForCompletion)
+        {
+            {
+                std::lock_guard<std::mutex> lock(job->mutex);
+                job->result = result;
+                job->done = true;
+            }
+            job->cv.notify_one();
+        }
+    }
+}
+
 bool SqliteStorage::upsertRecord(std::string_view collection, std::string_view document, std::int64_t timestamp, std::string_view data)
+{
+    const std::string collectionString(collection);
+    const std::string documentString(document);
+    const std::string dataString(data);
+    return enqueueWrite([this, collectionString, documentString, timestamp, dataString]() {
+        return upsertRecordNow(collectionString, documentString, timestamp, dataString);
+    }, true);
+}
+
+bool SqliteStorage::upsertRecordNow(std::string_view collection, std::string_view document, std::int64_t timestamp, std::string_view data)
 {
     if (m_db == nullptr)
     {
@@ -231,6 +364,15 @@ bool SqliteStorage::upsertRecord(std::string_view collection, std::string_view d
 
 bool SqliteStorage::deleteRecord(std::string_view collection, std::string_view document, std::int64_t timestamp)
 {
+    const std::string collectionString(collection);
+    const std::string documentString(document);
+    return enqueueWrite([this, collectionString, documentString, timestamp]() {
+        return deleteRecordNow(collectionString, documentString, timestamp);
+    }, false);
+}
+
+bool SqliteStorage::deleteRecordNow(std::string_view collection, std::string_view document, std::int64_t timestamp)
+{
     if (m_db == nullptr)
     {
         return false;
@@ -254,6 +396,15 @@ bool SqliteStorage::deleteRecord(std::string_view collection, std::string_view d
 }
 
 bool SqliteStorage::deleteRecordsInRange(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs)
+{
+    const std::string collectionString(collection);
+    const std::string documentString(document);
+    return enqueueWrite([this, collectionString, documentString, fromTs, toTs]() {
+        return deleteRecordsInRangeNow(collectionString, documentString, fromTs, toTs);
+    }, false);
+}
+
+bool SqliteStorage::deleteRecordsInRangeNow(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs)
 {
     if (m_db == nullptr)
     {
@@ -280,6 +431,15 @@ bool SqliteStorage::deleteRecordsInRange(std::string_view collection, std::strin
 
 bool SqliteStorage::deleteDocument(std::string_view collection, std::string_view document)
 {
+    const std::string collectionString(collection);
+    const std::string documentString(document);
+    return enqueueWrite([this, collectionString, documentString]() {
+        return deleteDocumentNow(collectionString, documentString);
+    }, false);
+}
+
+bool SqliteStorage::deleteDocumentNow(std::string_view collection, std::string_view document)
+{
     if (m_db == nullptr)
     {
         return false;
@@ -302,6 +462,14 @@ bool SqliteStorage::deleteDocument(std::string_view collection, std::string_view
 }
 
 bool SqliteStorage::deleteCollection(std::string_view collection)
+{
+    const std::string collectionString(collection);
+    return enqueueWrite([this, collectionString]() {
+        return deleteCollectionNow(collectionString);
+    }, false);
+}
+
+bool SqliteStorage::deleteCollectionNow(std::string_view collection)
 {
     if (m_db == nullptr)
     {
@@ -340,6 +508,16 @@ bool SqliteStorage::deleteCollection(std::string_view collection)
 
 bool SqliteStorage::upsertKeyValue(std::string_view collection, std::string_view key, std::string_view value)
 {
+    const std::string collectionString(collection);
+    const std::string keyString(key);
+    const std::string valueString(value);
+    return enqueueWrite([this, collectionString, keyString, valueString]() {
+        return upsertKeyValueNow(collectionString, keyString, valueString);
+    }, true);
+}
+
+bool SqliteStorage::upsertKeyValueNow(std::string_view collection, std::string_view key, std::string_view value)
+{
     if (m_db == nullptr)
     {
         return false;
@@ -358,6 +536,15 @@ bool SqliteStorage::upsertKeyValue(std::string_view collection, std::string_view
 
 bool SqliteStorage::removeKeyValue(std::string_view collection, std::string_view key)
 {
+    const std::string collectionString(collection);
+    const std::string keyString(key);
+    return enqueueWrite([this, collectionString, keyString]() {
+        return removeKeyValueNow(collectionString, keyString);
+    }, false);
+}
+
+bool SqliteStorage::removeKeyValueNow(std::string_view collection, std::string_view key)
+{
     if (m_db == nullptr)
     {
         return false;
@@ -374,6 +561,15 @@ bool SqliteStorage::removeKeyValue(std::string_view collection, std::string_view
 }
 
 bool SqliteStorage::upsertApiKey(std::string_view key, std::string_view scope, bool deletable)
+{
+    const std::string keyString(key);
+    const std::string scopeString(scope);
+    return enqueueWrite([this, keyString, scopeString, deletable]() {
+        return upsertApiKeyNow(keyString, scopeString, deletable);
+    }, true);
+}
+
+bool SqliteStorage::upsertApiKeyNow(std::string_view key, std::string_view scope, bool deletable)
 {
     if (m_db == nullptr)
     {
@@ -392,6 +588,14 @@ bool SqliteStorage::upsertApiKey(std::string_view key, std::string_view scope, b
 }
 
 bool SqliteStorage::deleteApiKey(std::string_view key)
+{
+    const std::string keyString(key);
+    return enqueueWrite([this, keyString]() {
+        return deleteApiKeyNow(keyString);
+    }, false);
+}
+
+bool SqliteStorage::deleteApiKeyNow(std::string_view key)
 {
     if (m_db == nullptr)
     {
@@ -469,20 +673,33 @@ bool SqliteStorage::ensureSchema()
 
 bool SqliteStorage::beginTransaction()
 {
-    return exec("BEGIN IMMEDIATE TRANSACTION;");
+    return enqueueWrite([this]() {
+        return execNow("BEGIN IMMEDIATE TRANSACTION;");
+    }, true);
 }
 
 bool SqliteStorage::commitTransaction()
 {
-    return exec("COMMIT;");
+    return enqueueWrite([this]() {
+        return execNow("COMMIT;");
+    }, true);
 }
 
 void SqliteStorage::rollbackTransaction()
 {
-    exec("ROLLBACK;");
+    (void)enqueueWrite([this]() {
+        return execNow("ROLLBACK;");
+    }, true);
 }
 
 bool SqliteStorage::checkpointWal(bool truncate)
+{
+    return enqueueWrite([this, truncate]() {
+        return checkpointWalNow(truncate);
+    }, true);
+}
+
+bool SqliteStorage::checkpointWalNow(bool truncate)
 {
     if (m_db == nullptr)
     {
@@ -511,6 +728,11 @@ bool SqliteStorage::checkpointWal(bool truncate)
 }
 
 bool SqliteStorage::exec(std::string_view sql) const
+{
+    return execNow(sql);
+}
+
+bool SqliteStorage::execNow(std::string_view sql) const
 {
     if (m_db == nullptr)
     {

@@ -314,9 +314,8 @@ void WebSocket::processMessage(ClientInfo& client, void* socket, ClientSender se
 
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - startedAt).count();
-    constexpr std::size_t LargeResponseBytes = 1024 * 1024;
-    constexpr std::int64_t SlowRequestMs = 250;
-    if (response.size() >= LargeResponseBytes || elapsedMs >= SlowRequestMs)
+    constexpr std::int64_t slowRequestMs = 250;
+    if (elapsedMs >= slowRequestMs)
     {
         const RequestLogFields fields = requestLogFields(msg.type, msg.data);
         std::cerr << "Request "
