@@ -250,6 +250,7 @@ void WebSocket::start(std::uint16_t port)
             const std::int64_t lifetimeMs = nowMs() - data->client.connectedAtMs;
             std::cerr << "Client disconnected: " << data->client.ip
                       << " ID " << data->client.id
+                      << " Name " << (data->client.name.empty() ? "-" : data->client.name)
                       << " CloseCode " << code
                       << " CloseReason " << message
                       << " LifetimeMs " << lifetimeMs
