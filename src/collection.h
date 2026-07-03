@@ -66,27 +66,15 @@ public:
     }
 
 private:
-    class RecordPool {
-    public:
-        DataRecord* create(std::int64_t timestamp, std::string_view data, bool isNew);
-        void release(DataRecord* record);
-        void clearFreeList();
-
-    private:
-        static constexpr std::size_t BlockSize = 4096;
-        std::vector<std::unique_ptr<DataRecord[]>> m_blocks;
-        std::vector<DataRecord*> m_free;
-        std::size_t m_nextIndex = BlockSize;
-    };
+    using RecordVector = std::vector<std::unique_ptr<DataRecord>>;
 
     void insertInternal(std::int64_t timestamp, std::string_view key, std::string_view data, bool persistToStorage);
-    int getLatestRecordIndex(const std::vector<DataRecord*>& records, std::int64_t timestamp) const;
-    int getEarliestRecordIndex(const std::vector<DataRecord*>& records, std::int64_t timestamp) const;
-    
+    int getLatestRecordIndex(const RecordVector& records, std::int64_t timestamp) const;
+    int getEarliestRecordIndex(const RecordVector& records, std::int64_t timestamp) const;
+
     std::string m_name;
-    std::unordered_map<std::string, std::vector<DataRecord*>> m_data;
+    std::unordered_map<std::string, RecordVector> m_data;
     std::unordered_map<std::string, std::string> m_key_value;
-    RecordPool m_recordPool;
     SqliteStorage* m_storage = nullptr;
     bool m_hasNewRecords = false;
     std::mutex m_flushMutex;
