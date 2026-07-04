@@ -26,6 +26,12 @@ public:
     ~Collection();
 
     void insert(std::int64_t timestamp, std::string_view key, std::string_view data);
+
+    // Pointer stability contract for the query methods below:
+    // returned DataRecord* / RecordMap / RecordList / SessionMap alias into m_data
+    // and are invalidated by any subsequent insert/delete/clear/loadFromDisk on this
+    // collection. Callers must consume them before releasing whatever mutex
+    // serialises writes (WebSocket::m_mutex today) and must not cache them.
     DataRecord* getLatestRecordForDocument(std::string_view key, std::int64_t timestamp);
     DataRecord* getEarliestRecordForDocument(std::string_view key, std::int64_t timestamp);
     RecordMap getAllRecords(std::int64_t timestamp,
