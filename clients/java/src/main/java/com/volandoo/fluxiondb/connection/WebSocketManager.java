@@ -1,6 +1,6 @@
 package com.volandoo.fluxiondb.connection;
 
-import com.volandoo.fluxiondb.exceptions.AuthenticationException;
+import com.volandoo.fluxiondb.exceptions.FluxionDBException;
 import com.volandoo.fluxiondb.exceptions.ConnectionException;
 import com.volandoo.fluxiondb.exceptions.TimeoutException;
 import com.volandoo.fluxiondb.json.JsonBuilder;
@@ -12,13 +12,11 @@ import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Logger;
 
 /**
  * Manages WebSocket connection lifecycle, message routing, and automatic reconnection.
@@ -32,20 +30,18 @@ public class WebSocketManager {
     private final long requestTimeoutMs;
     private final ReconnectionStrategy reconnectionStrategy;
 
-    private final AtomicReference<WebSocket> webSocket = new AtomicReference<>();
-    private final ConcurrentHashMap<String, CompletableFuture<String>> inflightRequests = new ConcurrentHashMap<>();
-    private final AtomicBoolean isConnecting = new AtomicBoolean(false);
-    private final AtomicBoolean shouldReconnect = new AtomicBoolean(true);
-    private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
-    private final AtomicReference<CompletableFuture<Void>> readyFuture = new AtomicReference<>();
+    private static final Logger LOG = Logger.getLogger(WebSocketManager.class.getName());
+
+    // Guarded by this manager's monitor, including transitions from listener callbacks.
+    private Session current;
+    private boolean autoReconnect = true;
+    private boolean shutdown;
 
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1, r -> {
         Thread t = new Thread(r, "fluxiondb-timeout-scheduler");
         t.setDaemon(true);
         return t;
     });
-
-    private final StringBuilder messageBuffer = new StringBuilder();
 
     public WebSocketManager(String url, String apiKey, String connectionName,
                             long requestTimeoutMs, ReconnectionStrategy reconnectionStrategy) {
@@ -60,113 +56,101 @@ public class WebSocketManager {
     /**
      * Establishes WebSocket connection and waits for authentication.
      */
-    public CompletableFuture<Void> connect() {
-        // If already connected, return immediately
-        WebSocket ws = webSocket.get();
-        if (ws != null && !ws.isOutputClosed()) {
-            return CompletableFuture.completedFuture(null);
+    public synchronized CompletableFuture<Void> connect() {
+        if (shutdown) {
+            return CompletableFuture.failedFuture(new ConnectionException("Client shut down"));
         }
-
-        // If already connecting, return existing future
-        if (!isConnecting.compareAndSet(false, true)) {
-            CompletableFuture<Void> existing = readyFuture.get();
-            return existing != null ? existing : CompletableFuture.completedFuture(null);
+        if (current == null) {
+            startSession(0, 0);
         }
-
-        CompletableFuture<Void> connectionFuture = new CompletableFuture<>();
-        readyFuture.set(connectionFuture);
-
-        try {
-            String wsUrl = buildAuthenticatedUrl();
-            URI uri = URI.create(wsUrl);
-
-            httpClient.newWebSocketBuilder()
-                    .buildAsync(uri, new FluxionDBWebSocketListener())
-                    .thenAccept(newWs -> {
-                        webSocket.set(newWs);
-                        // Don't complete connection here - wait for "ready" message
-                    })
-                    .exceptionally(ex -> {
-                        isConnecting.set(false);
-                        connectionFuture.completeExceptionally(
-                                new ConnectionException("Failed to establish WebSocket connection", ex));
-                        return null;
-                    });
-
-            // Timeout for initial connection
-            scheduler.schedule(() -> {
-                if (!connectionFuture.isDone()) {
-                    isConnecting.set(false);
-                    connectionFuture.completeExceptionally(
-                            new TimeoutException("Connection timeout - no ready message received"));
-                }
-            }, 10, TimeUnit.SECONDS);
-
-        } catch (Exception e) {
-            isConnecting.set(false);
-            connectionFuture.completeExceptionally(new ConnectionException("Failed to create WebSocket", e));
-        }
-
-        return connectionFuture;
+        return current.ready.copy();
     }
 
-    /**
-     * Sends a message and returns a CompletableFuture for the response.
-     */
-    public CompletableFuture<String> send(String type, String data) {
-        return connect().thenCompose(v -> {
-            WebSocket ws = webSocket.get();
-            if (ws == null || ws.isOutputClosed()) {
-                return CompletableFuture.failedFuture(
-                        new ConnectionException("WebSocket not connected"));
-            }
+    private void startSession(int attempt, long delayMs) {
+        Session session = new Session(attempt);
+        current = session;
+        session.timer = scheduler.schedule(() -> open(session), delayMs, TimeUnit.MILLISECONDS);
+    }
 
-            String messageId = RequestIdGenerator.generate();
-            CompletableFuture<String> responseFuture = new CompletableFuture<>();
-
-            inflightRequests.put(messageId, responseFuture);
-
-            String message = new JsonBuilder()
-                    .add("id", messageId)
-                    .add("type", type)
-                    .add("data", data)
-                    .build();
-
-            ws.sendText(message, true)
-                    .exceptionally(ex -> {
-                        inflightRequests.remove(messageId);
-                        responseFuture.completeExceptionally(
-                                new ConnectionException("Failed to send message", ex));
-                        return null;
-                    });
-
-            // Schedule timeout
-            scheduler.schedule(() -> {
-                CompletableFuture<String> removed = inflightRequests.remove(messageId);
-                if (removed != null && !removed.isDone()) {
-                    removed.completeExceptionally(new TimeoutException("Request timeout after " + requestTimeoutMs + "ms"));
+    private void open(Session session) {
+        CompletableFuture<WebSocket> handshake;
+        try {
+            synchronized (this) {
+                if (current != session) {
+                    return;
                 }
-            }, requestTimeoutMs, TimeUnit.MILLISECONDS);
-
-            return responseFuture;
+                session.timer = scheduler.schedule(() -> disconnect(session,
+                        new TimeoutException("Connection timeout - no ready message received"), true),
+                        10, TimeUnit.SECONDS);
+                handshake = httpClient.newWebSocketBuilder()
+                        .buildAsync(URI.create(buildAuthenticatedUrl()), session);
+                session.handshake = handshake;
+            }
+        } catch (RuntimeException ex) {
+            disconnect(session, new ConnectionException("Failed to create WebSocket", ex), false);
+            return;
+        }
+        handshake.whenComplete((ws, ex) -> {
+            if (ex != null) {
+                disconnect(session, new ConnectionException("WebSocket handshake failed", ex), false);
+            }
         });
     }
 
-    /**
-     * Closes the WebSocket connection and prevents reconnection.
-     */
-    public CompletableFuture<Void> close() {
-        shouldReconnect.set(false);
-
-        WebSocket ws = webSocket.get();
-        if (ws != null) {
-            return ws.sendClose(WebSocket.NORMAL_CLOSURE, "Client closing")
-                    .thenRun(() -> {
-                        webSocket.set(null);
-                        cleanupInflightRequests();
-                    });
+    public CompletableFuture<String> send(String type, String data) {
+        Session session;
+        synchronized (this) {
+            if (shutdown) {
+                return CompletableFuture.failedFuture(new ConnectionException("Client shut down"));
+            }
+            if (current == null) {
+                startSession(0, 0);
+            }
+            session = current;
         }
+        return session.ready.thenCompose(v -> send(session, type, data));
+    }
 
+    private synchronized CompletableFuture<String> send(Session session, String type, String data) {
+        if (current != session) {
+            return CompletableFuture.failedFuture(new ConnectionException("Connection closed"));
+        }
+        String id = RequestIdGenerator.generate();
+        String message = new JsonBuilder().add("id", id).add("type", type).add("data", data).build();
+        CompletableFuture<String> response = new CompletableFuture<>();
+        session.requests.put(id, response);
+        ScheduledFuture<?> timeout = scheduler.schedule(() -> {
+            if (session.requests.remove(id, response)) {
+                response.completeExceptionally(new TimeoutException("Request timeout after " + requestTimeoutMs + "ms"));
+            }
+        }, requestTimeoutMs, TimeUnit.MILLISECONDS);
+        response.whenComplete((value, error) -> timeout.cancel(false));
+        session.socket.sendText(message, true).whenComplete((ws, error) -> {
+            if (error != null && session.requests.remove(id, response)) {
+                response.completeExceptionally(new ConnectionException("Failed to send message", error));
+            }
+        });
+        return response;
+    }
+
+    public CompletableFuture<Void> close() {
+        Session session;
+        synchronized (this) {
+            autoReconnect = false;
+            session = current;
+            current = null;
+            if (session == null) {
+                return CompletableFuture.completedFuture(null);
+            }
+            session.timer.cancel(false);
+        }
+        session.failRequests(new ConnectionException("Client closed"));
+        if (session.socket != null) {
+            return session.socket.sendClose(WebSocket.NORMAL_CLOSURE, "Client closing").thenApply(ws -> null);
+        }
+        if (session.handshake != null) {
+            session.handshake.cancel(true);
+        }
         return CompletableFuture.completedFuture(null);
     }
 
@@ -175,9 +159,14 @@ public class WebSocketManager {
     }
 
     public void shutdown() {
-        shouldReconnect.set(false);
-        scheduler.shutdown();
-        close().join();
+        synchronized (this) {
+            shutdown = true;
+        }
+        try {
+            close().join();
+        } finally {
+            scheduler.shutdownNow();
+        }
     }
 
     private String buildAuthenticatedUrl() {
@@ -196,127 +185,119 @@ public class WebSocketManager {
         }
     }
 
-    private CompletableFuture<Void> reconnect() {
-        if (!shouldReconnect.get()) {
-            return CompletableFuture.completedFuture(null);
-        }
-
-        int attempt = reconnectAttempts.incrementAndGet();
-
-        if (!reconnectionStrategy.shouldRetry(attempt)) {
-            cleanupInflightRequests();
-            return CompletableFuture.failedFuture(
-                    new ConnectionException("Max reconnection attempts (" + reconnectionStrategy.getMaxAttempts() + ") exceeded"));
-        }
-
-        long delayMs = reconnectionStrategy.getDelayMs(attempt);
-
-        return CompletableFuture.runAsync(() -> {
-            try {
-                Thread.sleep(delayMs);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+    private void disconnect(Session session, RuntimeException error, boolean readyTimeout) {
+        synchronized (this) {
+            if (current != session || (readyTimeout && session.authenticated)) {
+                return;
             }
-        }).thenCompose(v -> {
-            isConnecting.set(false);
-            return connect();
-        });
+            current = null;
+            session.timer.cancel(false);
+            LOG.warning(error.getMessage());
+            if (!shutdown && autoReconnect && (session.authenticated || session.attempt > 0)) {
+                int next = session.authenticated ? 1 : session.attempt + 1;
+                if (reconnectionStrategy.shouldRetry(next)) {
+                    long delay = reconnectionStrategy.getDelayMs(next);
+                    LOG.info("Scheduling reconnect attempt " + next + " in " + delay + " ms");
+                    startSession(next, delay);
+                } else {
+                    LOG.warning("Reconnect limit reached after " + (next - 1) + " attempts");
+                }
+            }
+        }
+        if (readyTimeout) {
+            if (session.socket != null) {
+                session.socket.abort();
+            } else if (session.handshake != null) {
+                session.handshake.cancel(true);
+            }
+        }
+        session.failRequests(error);
     }
 
-    private void cleanupInflightRequests() {
-        ConnectionException error = new ConnectionException("Connection closed");
-        inflightRequests.forEach((id, future) -> {
-            if (!future.isDone()) {
-                future.completeExceptionally(error);
-            }
-        });
-        inflightRequests.clear();
-    }
+    private class Session implements WebSocket.Listener {
+        final int attempt;
+        final CompletableFuture<Void> ready = new CompletableFuture<>();
+        final ConcurrentHashMap<String, CompletableFuture<String>> requests = new ConcurrentHashMap<>();
+        final StringBuilder messageBuffer = new StringBuilder();
+        ScheduledFuture<?> timer;
+        CompletableFuture<WebSocket> handshake;
+        WebSocket socket;
+        boolean authenticated;
 
-    /**
-     * WebSocket.Listener implementation for handling WebSocket events.
-     */
-    private class FluxionDBWebSocketListener implements WebSocket.Listener {
+        Session(int attempt) {
+            this.attempt = attempt;
+        }
 
-        @Override
-        public void onOpen(WebSocket webSocket) {
-            webSocket.request(1);
+        void failRequests(RuntimeException error) {
+            ready.completeExceptionally(error);
+            requests.forEach((id, request) -> request.completeExceptionally(error));
+            requests.clear();
         }
 
         @Override
-        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+        public void onOpen(WebSocket ws) {
+            synchronized (WebSocketManager.this) {
+                if (current != this) {
+                    ws.abort();
+                    return;
+                }
+                socket = ws;
+            }
+            ws.request(1);
+        }
+
+        @Override
+        public CompletionStage<?> onText(WebSocket ws, CharSequence data, boolean last) {
             messageBuffer.append(data);
-
             if (last) {
-                String completeMessage = messageBuffer.toString();
+                String message = messageBuffer.toString();
                 messageBuffer.setLength(0);
-
                 try {
-                    handleMessage(completeMessage);
-                } catch (Exception e) {
-                    System.err.println("Error handling message: " + e.getMessage());
+                    handleMessage(message);
+                } catch (RuntimeException ex) {
+                    LOG.warning("Error handling WebSocket message: " + ex.getMessage());
                 }
             }
-
-            webSocket.request(1);
+            ws.request(1);
             return CompletableFuture.completedFuture(null);
         }
 
         @Override
-        public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-            WebSocketManager.this.webSocket.set(null);
-
-            // If authenticated, trigger reconnection
-            CompletableFuture<Void> ready = readyFuture.get();
-            if (ready != null && ready.isDone() && !ready.isCompletedExceptionally()) {
-                if (shouldReconnect.get()) {
-                    reconnect();
-                }
-            }
-
+        public CompletionStage<?> onClose(WebSocket ws, int statusCode, String reason) {
+            disconnect(this, new ConnectionException("WebSocket closed (" + statusCode + "): " + reason), false);
             return CompletableFuture.completedFuture(null);
         }
 
         @Override
-        public void onError(WebSocket webSocket, Throwable error) {
-            System.err.println("WebSocket error: " + error.getMessage());
-
-            CompletableFuture<Void> ready = readyFuture.get();
-            if (ready != null && !ready.isDone()) {
-                ready.completeExceptionally(new ConnectionException("WebSocket error during connection", error));
-                isConnecting.set(false);
-            } else if (shouldReconnect.get()) {
-                reconnect();
-            }
+        public void onError(WebSocket ws, Throwable error) {
+            disconnect(this, new ConnectionException("WebSocket error: " + error.getClass().getSimpleName(), error), false);
         }
 
         private void handleMessage(String message) {
             Map<String, Object> parsed = JsonParser.parseObject(message);
-            String type = JsonParser.getString(parsed, "type");
-
-            // Handle "ready" message (authentication successful)
-            if (MessageTypes.READY.equals(type)) {
-                CompletableFuture<Void> ready = readyFuture.get();
-                if (ready != null) {
-                    ready.complete(null);
-                    reconnectAttempts.set(0); // Reset reconnection counter
+            if (MessageTypes.READY.equals(JsonParser.getString(parsed, "type"))) {
+                synchronized (WebSocketManager.this) {
+                    if (current != this || authenticated) {
+                        return;
+                    }
+                    authenticated = true;
+                    timer.cancel(false);
+                    if (attempt > 0) {
+                        LOG.info("WebSocket reconnected on attempt " + attempt);
+                    }
                 }
-                isConnecting.set(false);
+                ready.complete(null);
                 return;
             }
-
-            // Route response to inflight request
             String id = JsonParser.getString(parsed, "id");
             if (id != null) {
-                CompletableFuture<String> responseFuture = inflightRequests.remove(id);
-                if (responseFuture != null) {
-                    // Check for error in response
+                CompletableFuture<String> response = requests.remove(id);
+                if (response != null) {
                     String error = JsonParser.getString(parsed, "error");
-                    if (error != null) {
-                        responseFuture.completeExceptionally(
-                                new com.volandoo.fluxiondb.exceptions.FluxionDBException("Server error: " + error));
+                    if (error == null) {
+                        response.complete(message);
                     } else {
-                        responseFuture.complete(message);
+                        response.completeExceptionally(new FluxionDBException("Server error: " + error));
                     }
                 }
             }

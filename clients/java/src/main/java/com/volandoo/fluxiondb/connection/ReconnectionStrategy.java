@@ -44,7 +44,7 @@ public class ReconnectionStrategy {
      * @return true if should retry, false otherwise
      */
     public boolean shouldRetry(int attemptNumber) {
-        return attemptNumber < maxAttempts;
+        return attemptNumber <= maxAttempts;
     }
 
     public int getMaxAttempts() {
