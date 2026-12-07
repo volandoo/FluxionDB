@@ -3,6 +3,7 @@ package com.volandoo.fluxiondb.connection;
 import com.volandoo.fluxiondb.FluxionDBClient;
 import com.volandoo.fluxiondb.FluxionDBClientBuilder;
 import com.volandoo.fluxiondb.exceptions.ConnectionException;
+import com.volandoo.fluxiondb.exceptions.TimeoutException;
 
 import com.volandoo.fluxiondb.json.JsonParser;
 
@@ -13,6 +14,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
@@ -24,6 +26,8 @@ import java.util.concurrent.TimeUnit;
 /** Standalone loopback regression test. Run with the Java client JAR on the classpath. */
 public class ReconnectTest {
     public static void main(String[] args) throws Exception {
+        retryFromReadyTimeout();
+        overlappingClose();
         try (ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
              FluxionDBClient client = new FluxionDBClientBuilder()
                      .url("ws://127.0.0.1:" + server.getLocalPort())
@@ -82,6 +86,64 @@ public class ReconnectTest {
                 client.closeAsync().get(2, TimeUnit.SECONDS);
             }
             expectNoRetry(server);
+        }
+    }
+
+    private static void retryFromReadyTimeout() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+             FluxionDBClient client = new FluxionDBClientBuilder()
+                     .url("ws://127.0.0.1:" + server.getLocalPort()).apiKey("test").build()) {
+            server.setSoTimeout(15000);
+            CompletableFuture<Void> retry = client.connect().exceptionally(error -> {
+                if (!(error.getCause() instanceof TimeoutException)) {
+                    throw new AssertionError("Expected the ready deadline to expire", error);
+                }
+                return client.connect().join();
+            });
+            try (Socket silent = upgrade(server); Socket recovered = upgrade(server)) {
+                ready(recovered);
+                retry.get(2, TimeUnit.SECONDS);
+                client.closeAsync().get(2, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private static void overlappingClose() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            server.setSoTimeout(5000);
+            CompletableFuture<WebSocket> frame = new CompletableFuture<>();
+            WebSocketManager manager = new WebSocketManager("ws://127.0.0.1:" + server.getLocalPort(),
+                    "test", null, 2000, new ReconnectionStrategy(0, 0)) {
+                @Override
+                CompletableFuture<WebSocket> sendClose(WebSocket socket) {
+                    return frame;
+                }
+            };
+            CompletableFuture<Void> connected = manager.connect();
+            try (Socket socket = upgrade(server)) {
+                ready(socket);
+                connected.get(2, TimeUnit.SECONDS);
+                CompletableFuture<Void> first = manager.close();
+                CompletableFuture<Void> second = manager.close();
+                if (second.isDone()) {
+                    throw new AssertionError("Overlapping close completed before the send");
+                }
+                ConnectionException failure = new ConnectionException("close send failed");
+                frame.completeExceptionally(failure);
+                for (CompletableFuture<Void> close : List.of(first, second)) {
+                    try {
+                        close.get(2, TimeUnit.SECONDS);
+                        throw new AssertionError("Expected close send failure");
+                    } catch (ExecutionException expected) {
+                        if (expected.getCause() != failure) {
+                            throw expected;
+                        }
+                    }
+                }
+            } finally {
+                frame.complete(null);
+                manager.shutdown();
+            }
         }
     }
 

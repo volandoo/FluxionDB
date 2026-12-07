@@ -34,6 +34,7 @@ public class WebSocketManager {
 
     // Guarded by this manager's monitor, including transitions from listener callbacks.
     private Session current;
+    private CompletableFuture<Void> closing = CompletableFuture.completedFuture(null);
     private boolean autoReconnect = true;
     private boolean shutdown;
 
@@ -63,7 +64,13 @@ public class WebSocketManager {
         if (current == null) {
             startSession(0, 0);
         }
-        return current.ready.copy();
+        return forCaller(current.ready);
+    }
+
+    // A caller can synchronously wait for another operation from a completion handler.
+    // Deliver both success and failure off the scheduler and WebSocket listener threads.
+    private static <T> CompletableFuture<T> forCaller(CompletableFuture<T> future) {
+        return future.isDone() ? future.copy() : future.whenCompleteAsync((value, error) -> {});
     }
 
     private void startSession(int attempt, long delayMs) {
@@ -108,7 +115,7 @@ public class WebSocketManager {
             }
             session = current;
         }
-        return session.ready.thenCompose(v -> send(session, type, data));
+        return forCaller(session.ready.thenCompose(v -> send(session, type, data)));
     }
 
     private synchronized CompletableFuture<String> send(Session session, String type, String data) {
@@ -135,23 +142,42 @@ public class WebSocketManager {
 
     public CompletableFuture<Void> close() {
         Session session;
+        CompletableFuture<Void> result;
         synchronized (this) {
             autoReconnect = false;
             session = current;
-            current = null;
             if (session == null) {
-                return CompletableFuture.completedFuture(null);
+                return closing.isDone() ? CompletableFuture.completedFuture(null) : closing.copy();
             }
+            result = new CompletableFuture<>();
+            closing = result;
+            current = null;
             session.timer.cancel(false);
         }
-        session.failRequests(new ConnectionException("Client closed"));
-        if (session.socket != null) {
-            return session.socket.sendClose(WebSocket.NORMAL_CLOSURE, "Client closing").thenApply(ws -> null);
+        try {
+            session.failRequests(new ConnectionException("Client closed"));
+            if (session.socket != null) {
+                sendClose(session.socket).whenComplete((ws, error) -> {
+                    if (error == null) {
+                        result.complete(null);
+                    } else {
+                        result.completeExceptionally(error);
+                    }
+                });
+            } else {
+                if (session.handshake != null) {
+                    session.handshake.cancel(true);
+                }
+                result.complete(null);
+            }
+        } catch (RuntimeException error) {
+            result.completeExceptionally(error);
         }
-        if (session.handshake != null) {
-            session.handshake.cancel(true);
-        }
-        return CompletableFuture.completedFuture(null);
+        return result.copy();
+    }
+
+    CompletableFuture<WebSocket> sendClose(WebSocket socket) {
+        return socket.sendClose(WebSocket.NORMAL_CLOSURE, "Client closing");
     }
 
     public void setConnectionName(String name) {
